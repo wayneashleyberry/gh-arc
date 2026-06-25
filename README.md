@@ -2,7 +2,6 @@
 
 > ✨ A GitHub (gh) CLI extension to find archived dependencies.
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/wayneashleyberry/gh-arc.svg)](https://pkg.go.dev/github.com/wayneashleyberry/gh-arc)
 [![Go Report Card](https://goreportcard.com/badge/github.com/wayneashleyberry/gh-arc)](https://goreportcard.com/report/github.com/wayneashleyberry/gh-arc)
 [![lint](https://github.com/wayneashleyberry/gh-arc/actions/workflows/lint.yaml/badge.svg)](https://github.com/wayneashleyberry/gh-arc/actions/workflows/lint.yaml)
 [![run](https://github.com/wayneashleyberry/gh-arc/actions/workflows/run.yaml/badge.svg)](https://github.com/wayneashleyberry/gh-arc/actions/workflows/run.yaml)
@@ -52,13 +51,13 @@ NAME:
    arc - List archived dependencies
 
 USAGE:
-   arc [global options] command [command options]
+   arc [global options] [command [command options]]
 
 COMMANDS:
    gomod    List archived go modules
    help, h  Shows a list of commands or help for one command
 
 GLOBAL OPTIONS:
-   --debug     Print debug logs (default: false)
+   --debug     Print debug logs
    --help, -h  show help
 ```
