@@ -5,8 +5,10 @@ package gomod
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -15,29 +17,54 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-// archivedPrinter encapsulates printing and counting archived repos.
-type archivedPrinter struct {
-	count int64
-	mu    sync.Mutex
+// finding describes a single archived dependency discovered in a go.mod file.
+type finding struct {
+	goModPath string
+	repo      string
+	pushedAt  string
+	indirect  bool
 }
 
-func (ap *archivedPrinter) Print(goModPath, repo, pushedAt string, indirect bool) {
-	if indirect {
-		fmt.Printf("%s: https://github.com/%s (last push: %s) // indirect\n", goModPath, repo, pushedAt)
-	} else {
-		fmt.Printf("%s: https://github.com/%s (last push: %s)\n", goModPath, repo, pushedAt)
+// collector gathers archived findings from concurrent workers and renders them
+// in a deterministic order. It is safe for concurrent use.
+type collector struct {
+	mu       sync.Mutex
+	findings []finding
+}
+
+// Add records an archived finding. It is safe to call from multiple goroutines.
+func (c *collector) Add(f finding) {
+	c.mu.Lock()
+	c.findings = append(c.findings, f)
+	c.mu.Unlock()
+}
+
+// Flush writes all collected findings to w in a stable order (by go.mod path,
+// then repository) and returns the number of findings written.
+func (c *collector) Flush(w io.Writer) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	slices.SortFunc(c.findings, func(a, b finding) int {
+		if n := strings.Compare(a.goModPath, b.goModPath); n != 0 {
+			return n
+		}
+
+		return strings.Compare(a.repo, b.repo)
+	})
+
+	for _, f := range c.findings {
+		line := fmt.Sprintf("%s: https://github.com/%s (last push: %s)", f.goModPath, f.repo, f.pushedAt)
+		if f.indirect {
+			line += " // indirect"
+		}
+
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return 0, fmt.Errorf("failed to write output: %w", err)
+		}
 	}
 
-	ap.mu.Lock()
-	ap.count++
-	ap.mu.Unlock()
-}
-
-func (ap *archivedPrinter) Count() int {
-	ap.mu.Lock()
-	defer ap.mu.Unlock()
-
-	return int(ap.count)
+	return len(c.findings), nil
 }
 
 // RepoInfo holds information about a discovered repository in a go.mod file.
@@ -53,14 +80,14 @@ func DiscoverGitHubDependencies(ctx context.Context, goModFileNames []string) ma
 	for _, name := range goModFileNames {
 		data, err := os.ReadFile(name) // #nosec G304
 		if err != nil {
-			slog.DebugContext(ctx, fmt.Sprintf("could not open %s: %v", name, err))
+			slog.WarnContext(ctx, fmt.Sprintf("could not open %s: %v", name, err))
 
 			continue
 		}
 
 		mf, err := modfile.Parse(name, data, nil)
 		if err != nil {
-			slog.DebugContext(ctx, fmt.Sprintf("failed to parse %s: %v", name, err))
+			slog.WarnContext(ctx, fmt.Sprintf("failed to parse %s: %v", name, err))
 
 			continue
 		}
@@ -113,9 +140,10 @@ func DiscoverGitHubDependencies(ctx context.Context, goModFileNames []string) ma
 	return repos
 }
 
-// ListArchived lists archived Go modules, optionally including
-// indirect ones. Returns the count of archived repos found.
-func ListArchived(ctx context.Context, checkIndirect bool) (int, error) {
+// ListArchived lists archived Go modules, optionally including indirect ones.
+// Results are written to w in a stable order and the count of archived
+// findings is returned.
+func ListArchived(ctx context.Context, w io.Writer, checkIndirect bool) (int, error) {
 	goModFileNames, err := files.RecursiveFind(ctx, "go.mod")
 	if err != nil {
 		return 0, fmt.Errorf("failed to find go.mod files: %w", err)
@@ -129,61 +157,73 @@ func ListArchived(ctx context.Context, checkIndirect bool) (int, error) {
 		return 0, nil
 	}
 
-	client, err := client.New()
+	gh, err := client.New()
 	if err != nil {
 		return 0, fmt.Errorf("failed to create github api client: %w", err)
 	}
 
 	var wg sync.WaitGroup
 
-	ap := &archivedPrinter{}
+	col := &collector{}
 
 	for repo, infos := range repos {
 		// Skip this repository if the user does not want to include indirect
 		// dependencies and all references to this repository are indirect. This
 		// ensures that only directly required repositories are processed unless
 		// indirects are explicitly requested.
-		if !checkIndirect {
-			onlyIndirect := true
-
-			for _, info := range infos {
-				if !info.indirect {
-					onlyIndirect = false
-
-					break
-				}
-			}
-
-			if onlyIndirect {
-				continue
-			}
+		if !checkIndirect && allIndirect(infos) {
+			continue
 		}
 
 		wg.Add(1)
 
-		go func(repo string, infos []RepoInfo) {
+		go func() {
 			defer wg.Done()
 
-			result, err := client.GetRepoResult(repo)
+			result, err := gh.GetRepoResult(repo)
 			if err != nil {
-				slog.DebugContext(ctx, fmt.Sprintf("error fetching repo %s: %v", repo, err))
+				slog.WarnContext(ctx, fmt.Sprintf("error fetching repo %s: %v", repo, err))
 
 				return
 			}
 
-			if result.Archived {
-				for _, info := range infos {
-					if !checkIndirect && info.indirect {
-						continue
-					}
-
-					ap.Print(info.goModPath, repo, result.PushedAt, info.indirect)
-				}
+			if !result.Archived {
+				return
 			}
-		}(repo, infos)
+
+			for _, info := range infos {
+				if !checkIndirect && info.indirect {
+					continue
+				}
+
+				col.Add(finding{
+					goModPath: info.goModPath,
+					repo:      repo,
+					pushedAt:  result.PushedAt,
+					indirect:  info.indirect,
+				})
+			}
+		}()
 	}
 
 	wg.Wait()
 
-	return ap.Count(), nil
+	count, err := col.Flush(w)
+	if err != nil {
+		return 0, err
+	}
+
+	return count, nil
+}
+
+// allIndirect reports whether every reference to a repository is an indirect
+// dependency.
+func allIndirect(infos []RepoInfo) bool {
+	for _, info := range infos {
+		if !info.indirect {
+			return false
+		}
+	}
+
+	return true
 }

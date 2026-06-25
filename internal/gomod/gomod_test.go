@@ -3,7 +3,6 @@ package gomod
 import (
 	"bytes"
 	"context"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,50 +10,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func captureStdout(t *testing.T, f func()) string {
-	t.Helper()
+func TestCollector_Flush_Direct(t *testing.T) {
+	t.Parallel()
 
-	old := os.Stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	f()
-
-	_ = w.Close()
-
-	os.Stdout = old
+	col := &collector{}
+	col.Add(finding{goModPath: "foo/go.mod", repo: "owner/repo", pushedAt: "2025-07-18T12:00:00Z"})
 
 	var buf bytes.Buffer
 
-	_, _ = io.Copy(&buf, r)
-
-	return buf.String()
-}
-
-func TestArchivedPrinter_Print_Direct(t *testing.T) {
-	t.Parallel()
-
-	ap := &archivedPrinter{}
-	out := captureStdout(t, func() {
-		ap.Print("foo/go.mod", "owner/repo", "2025-07-18T12:00:00Z", false)
-	})
+	count, err := col.Flush(&buf)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 
 	expected := "foo/go.mod: https://github.com/owner/repo (last push: 2025-07-18T12:00:00Z)\n"
-	require.Equal(t, expected, out)
-	require.Equal(t, 1, ap.Count())
+	require.Equal(t, expected, buf.String())
 }
 
-func TestArchivedPrinter_Print_Indirect(t *testing.T) {
+func TestCollector_Flush_Indirect(t *testing.T) {
 	t.Parallel()
 
-	ap := &archivedPrinter{}
-	out := captureStdout(t, func() {
-		ap.Print("bar/go.mod", "owner/repo", "2025-07-18T12:00:00Z", true)
-	})
+	col := &collector{}
+	col.Add(finding{goModPath: "bar/go.mod", repo: "owner/repo", pushedAt: "2025-07-18T12:00:00Z", indirect: true})
+
+	var buf bytes.Buffer
+
+	count, err := col.Flush(&buf)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
 
 	expected := "bar/go.mod: https://github.com/owner/repo (last push: 2025-07-18T12:00:00Z) // indirect\n"
-	require.Equal(t, expected, out)
-	require.Equal(t, 1, ap.Count())
+	require.Equal(t, expected, buf.String())
+}
+
+func TestCollector_Flush_SortsDeterministically(t *testing.T) {
+	t.Parallel()
+
+	col := &collector{}
+	col.Add(finding{goModPath: "b/go.mod", repo: "owner/zeta", pushedAt: "t"})
+	col.Add(finding{goModPath: "a/go.mod", repo: "owner/beta", pushedAt: "t"})
+	col.Add(finding{goModPath: "a/go.mod", repo: "owner/alpha", pushedAt: "t"})
+
+	var buf bytes.Buffer
+
+	count, err := col.Flush(&buf)
+	require.NoError(t, err)
+	require.Equal(t, 3, count)
+
+	expected := "a/go.mod: https://github.com/owner/alpha (last push: t)\n" +
+		"a/go.mod: https://github.com/owner/beta (last push: t)\n" +
+		"b/go.mod: https://github.com/owner/zeta (last push: t)\n"
+	require.Equal(t, expected, buf.String())
 }
 
 func writeTempFile(t *testing.T, dir, name, content string) string {

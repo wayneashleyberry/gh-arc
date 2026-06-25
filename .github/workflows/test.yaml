@@ -21,7 +21,7 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
       - run: go mod verify
-      - run: go test -v ./... -coverprofile=coverage.out
+      - run: go test -race -v ./... -coverprofile=coverage.out
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - run: go tool cover -func=coverage.out

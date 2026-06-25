@@ -13,7 +13,7 @@ import (
 )
 
 func setDefaultLogger(level slog.Leveler) {
-	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+	handler := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 		Level: level,
 	})
 
@@ -26,7 +26,7 @@ func main() {
 	ctx := context.Background()
 
 	if err := run(ctx); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -64,7 +64,7 @@ func run(_ context.Context) error {
 				Action: func(c *cli.Context) error {
 					checkIndirect := c.Bool("indirect")
 
-					count, err := gomod.ListArchived(c.Context, checkIndirect)
+					count, err := gomod.ListArchived(c.Context, os.Stdout, checkIndirect)
 					if err != nil {
 						return fmt.Errorf("failed to list archived go modules: %w", err)
 					}

@@ -73,6 +73,7 @@ func TestGetRepoResult_APISuccess(t *testing.T) {
 			if !ok {
 				return errors.New("wrong type")
 			}
+
 			r.Archived = false
 			r.PushedAt = "2025-07-18T12:00:00Z"
 
