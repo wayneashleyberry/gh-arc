@@ -4,11 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/urfave/cli/v2"
+	"github.com/urfave/cli/v3"
 	"github.com/wayneashleyberry/gh-arc/internal/gomod"
 )
 
@@ -17,39 +20,39 @@ func setDefaultLogger(level slog.Leveler) {
 		Level: level,
 	})
 
-	logger := slog.New(handler)
-
-	slog.SetDefault(logger)
+	slog.SetDefault(slog.New(handler))
 }
 
 func main() {
-	ctx := context.Background()
-
-	if err := run(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
+	os.Exit(run())
 }
 
-func run(_ context.Context) error {
+// run wires up and executes the CLI, returning the process exit code. It is
+// kept separate from main so that deferred cleanup runs before os.Exit.
+func run() int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	setDefaultLogger(slog.LevelInfo)
 
-	app := &cli.App{
+	cmd := &cli.Command{
 		Name:  "arc",
 		Usage: "List archived dependencies",
+		// Handle exit codes in run() so deferred cleanup executes, rather than
+		// letting urfave/cli call os.Exit directly.
+		ExitErrHandler: func(context.Context, *cli.Command, error) {},
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:  "debug",
-				Value: false,
 				Usage: "Print debug logs",
-				Action: func(_ *cli.Context, v bool) error {
-					if v {
-						setDefaultLogger(slog.LevelDebug)
-					}
-
-					return nil
-				},
 			},
+		},
+		Before: func(ctx context.Context, cmd *cli.Command) (context.Context, error) {
+			if cmd.Bool("debug") {
+				setDefaultLogger(slog.LevelDebug)
+			}
+
+			return ctx, nil
 		},
 		Commands: []*cli.Command{
 			{
@@ -61,10 +64,8 @@ func run(_ context.Context) error {
 						Usage: "Include indirect go modules",
 					},
 				},
-				Action: func(c *cli.Context) error {
-					checkIndirect := c.Bool("indirect")
-
-					count, err := gomod.ListArchived(c.Context, os.Stdout, checkIndirect)
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					count, err := gomod.ListArchived(ctx, os.Stdout, cmd.Bool("indirect"))
 					if err != nil {
 						return fmt.Errorf("failed to list archived go modules: %w", err)
 					}
@@ -79,5 +80,21 @@ func run(_ context.Context) error {
 		},
 	}
 
-	return app.Run(os.Args)
+	err := cmd.Run(ctx, os.Args)
+	if err == nil {
+		return 0
+	}
+
+	var exitCoder cli.ExitCoder
+	if errors.As(err, &exitCoder) {
+		if msg := exitCoder.Error(); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+
+		return exitCoder.ExitCode()
+	}
+
+	fmt.Fprintln(os.Stderr, err)
+
+	return 1
 }

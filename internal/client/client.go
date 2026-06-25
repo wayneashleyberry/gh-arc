@@ -1,29 +1,37 @@
-// Package client provides a GitHub API client with transparent caching for repository metadata.
-// It allows efficient retrieval of repository information such as archived status and last push date,
-// reducing redundant API calls by using an in-memory cache.
+// Package client provides a GitHub API client for retrieving repository
+// metadata such as archived status and last push date. Responses are cached on
+// disk by go-gh, so repeated invocations avoid redundant API calls.
 package client
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/cli/go-gh/v2/pkg/api"
-	"github.com/patrickmn/go-cache"
 )
 
-// CachedGitHubClient wraps the GitHub API client and transparently caches repo
-// results.
-// restClient defines the minimal interface needed for CachedGitHubClient.
+// cacheTTL is how long cached API responses remain valid. Archived status
+// changes infrequently, so an hour keeps repeated runs fast without serving
+// badly stale data.
+const cacheTTL = time.Hour
+
+// requestTimeout bounds each individual API request.
+const requestTimeout = 30 * time.Second
+
+// restClient defines the minimal interface needed by Client. It is satisfied by
+// go-gh's *api.RESTClient and is stubbed in tests.
 type restClient interface {
-	Get(path string, resp any) error
+	DoWithContext(ctx context.Context, method, path string, body io.Reader, response any) error
 }
 
-// Client provides methods to interact with the GitHub API and transparently cache repository metadata.
-// It is safe for concurrent use by multiple goroutines.
+// Client retrieves repository metadata from the GitHub API.
 type Client struct {
 	client restClient
-	cache  *cache.Cache
 }
 
 // RepoResult contains metadata about a GitHub repository, including its
@@ -33,52 +41,42 @@ type RepoResult struct {
 	PushedAt string `json:"pushed_at"`
 }
 
-// New creates a new CachedGitHubClient with a default REST
-// client and an in-memory cache. The cache is used to store repository metadata
-// and reduce redundant API calls. Returns an error if the GitHub API client
-// cannot be created.
-// New creates a new CachedGitHubClient with a default REST client and an in-memory cache.
+// New creates a Client backed by go-gh's default REST client with on-disk
+// caching enabled. It returns an error if the GitHub API client cannot be
+// created.
 func New() (*Client, error) {
-	client, err := api.DefaultRESTClient()
+	client, err := api.NewRESTClient(api.ClientOptions{
+		EnableCache: true,
+		CacheTTL:    cacheTTL,
+		Timeout:     requestTimeout,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GitHub API client: %w", err)
 	}
 
-	c := cache.New(1*time.Hour, 2*time.Hour)
-
-	return &Client{client: client, cache: c}, nil
+	return &Client{client: client}, nil
 }
 
 // NewWithClient allows injecting a custom REST client (for testing).
 func NewWithClient(client restClient) *Client {
-	c := cache.New(1*time.Hour, 2*time.Hour)
-
-	return &Client{client: client, cache: c}
+	return &Client{client: client}
 }
 
 // GetRepoResult returns the archived status and last push date for a GitHub
-// repository. It transparently caches results to avoid redundant API calls. The
-// repo argument should be in the form "owner/repo".
-func (c *Client) GetRepoResult(repo string) (RepoResult, error) {
-	if cached, found := c.cache.Get(repo); found {
-		return cached.(RepoResult), nil
-	}
-
-	ownerRepo := strings.Split(repo, "/")
-	if len(ownerRepo) != 2 {
+// repository. The repo argument must be in the form "owner/repo".
+func (c *Client) GetRepoResult(ctx context.Context, repo string) (RepoResult, error) {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return RepoResult{}, fmt.Errorf("invalid repo: %s", repo)
 	}
 
+	path := fmt.Sprintf("repos/%s/%s", url.PathEscape(owner), url.PathEscape(name))
+
 	var result RepoResult
 
-	path := fmt.Sprintf("repos/%s/%s", ownerRepo[0], ownerRepo[1])
-
-	err := c.client.Get(path, &result)
-	if err != nil {
+	if err := c.client.DoWithContext(ctx, http.MethodGet, path, nil, &result); err != nil {
 		return RepoResult{}, fmt.Errorf("failed to fetch repo %s: %w", repo, err)
 	}
-
-	c.cache.Set(repo, result, cache.DefaultExpiration)
 
 	return result, nil
 }

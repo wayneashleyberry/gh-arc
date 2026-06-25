@@ -10,11 +10,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testRepo = "owner/repo"
+
+func TestGithubRepo(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]struct {
+		modPath  string
+		wantRepo string
+		wantOK   bool
+	}{
+		"simple":           {"github.com/owner/repo", testRepo, true},
+		"major version":    {"github.com/owner/repo/v2", testRepo, true},
+		"submodule":        {"github.com/owner/repo/sub", testRepo, true},
+		"not github":       {"golang.org/x/mod", "", false},
+		"missing repo":     {"github.com/owner", "", false},
+		"empty":            {"", "", false},
+		"prefix lookalike": {"github.community/owner/repo", "", false},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			repo, ok := githubRepo(tc.modPath)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantRepo, repo)
+		})
+	}
+}
+
+func TestAllIndirect(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, allIndirect(nil))
+	require.True(t, allIndirect([]RepoInfo{{indirect: true}}))
+	require.False(t, allIndirect([]RepoInfo{{indirect: true}, {indirect: false}}))
+	require.False(t, allIndirect([]RepoInfo{{indirect: false}}))
+}
+
 func TestCollector_Flush_Direct(t *testing.T) {
 	t.Parallel()
 
 	col := &collector{}
-	col.Add(finding{goModPath: "foo/go.mod", repo: "owner/repo", pushedAt: "2025-07-18T12:00:00Z"})
+	col.Add(finding{goModPath: "foo/go.mod", repo: testRepo, pushedAt: "2025-07-18T12:00:00Z"})
 
 	var buf bytes.Buffer
 
@@ -30,7 +69,7 @@ func TestCollector_Flush_Indirect(t *testing.T) {
 	t.Parallel()
 
 	col := &collector{}
-	col.Add(finding{goModPath: "bar/go.mod", repo: "owner/repo", pushedAt: "2025-07-18T12:00:00Z", indirect: true})
+	col.Add(finding{goModPath: "bar/go.mod", repo: testRepo, pushedAt: "2025-07-18T12:00:00Z", indirect: true})
 
 	var buf bytes.Buffer
 

@@ -1,22 +1,21 @@
 package client
 
 import (
+	"context"
 	"errors"
+	"io"
 	"testing"
 
-	"github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
 )
 
-// mockRESTClient implements the minimal interface needed for testing
-// Only Get is used in CachedGitHubClient
-
+// mockRESTClient implements the minimal interface needed for testing.
 type mockRESTClient struct {
-	getFunc func(string, any) error
+	doFunc func(ctx context.Context, method, path string, body io.Reader, response any) error
 }
 
-func (m *mockRESTClient) Get(path string, v any) error {
-	return m.getFunc(path, v)
+func (m *mockRESTClient) DoWithContext(ctx context.Context, method, path string, body io.Reader, response any) error {
+	return m.doFunc(ctx, method, path, body, response)
 }
 
 func TestNew(t *testing.T) {
@@ -25,20 +24,7 @@ func TestNew(t *testing.T) {
 	c, err := New()
 	require.NoError(t, err)
 	require.NotNil(t, c)
-	require.NotNil(t, c.cache)
-}
-
-func TestGetRepoResult_CacheHit(t *testing.T) {
-	t.Parallel()
-
-	c := NewWithClient(&mockRESTClient{})
-	repo := "owner/repo"
-	want := RepoResult{Archived: true, PushedAt: "2024-01-01T00:00:00Z"}
-	c.cache.Set(repo, want, cache.DefaultExpiration)
-
-	got, err := c.GetRepoResult(repo)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	require.NotNil(t, c.client)
 }
 
 func TestGetRepoResult_InvalidRepo(t *testing.T) {
@@ -46,20 +32,22 @@ func TestGetRepoResult_InvalidRepo(t *testing.T) {
 
 	c := NewWithClient(&mockRESTClient{})
 
-	_, err := c.GetRepoResult("invalidrepo")
-	require.Error(t, err)
+	for _, repo := range []string{"invalidrepo", "owner/", "/repo", "owner/repo/extra", ""} {
+		_, err := c.GetRepoResult(context.Background(), repo)
+		require.Error(t, err, "expected error for %q", repo)
+	}
 }
 
 func TestGetRepoResult_APIFailure(t *testing.T) {
 	t.Parallel()
 
 	c := NewWithClient(&mockRESTClient{
-		getFunc: func(_ string, _ any) error {
+		doFunc: func(_ context.Context, _, _ string, _ io.Reader, _ any) error {
 			return errors.New("api error")
 		},
 	})
 
-	_, err := c.GetRepoResult("owner/repo")
+	_, err := c.GetRepoResult(context.Background(), "owner/repo")
 	require.Error(t, err)
 	require.Equal(t, "failed to fetch repo owner/repo: api error", err.Error())
 }
@@ -68,8 +56,11 @@ func TestGetRepoResult_APISuccess(t *testing.T) {
 	t.Parallel()
 
 	c := NewWithClient(&mockRESTClient{
-		getFunc: func(_ string, v any) error {
-			r, ok := v.(*RepoResult)
+		doFunc: func(_ context.Context, method, path string, _ io.Reader, response any) error {
+			require.Equal(t, "GET", method)
+			require.Equal(t, "repos/owner/repo", path)
+
+			r, ok := response.(*RepoResult)
 			if !ok {
 				return errors.New("wrong type")
 			}
@@ -80,16 +71,9 @@ func TestGetRepoResult_APISuccess(t *testing.T) {
 			return nil
 		},
 	})
-	repo := "owner/repo"
 
-	got, err := c.GetRepoResult(repo)
+	got, err := c.GetRepoResult(context.Background(), "owner/repo")
 	require.NoError(t, err)
-
 	require.False(t, got.Archived)
 	require.Equal(t, "2025-07-18T12:00:00Z", got.PushedAt)
-
-	// Should be cached now
-	cached, found := c.cache.Get(repo)
-	require.True(t, found)
-	require.Equal(t, cached, got)
 }

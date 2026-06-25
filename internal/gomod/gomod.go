@@ -15,7 +15,13 @@ import (
 	"github.com/wayneashleyberry/gh-arc/internal/client"
 	"github.com/wayneashleyberry/gh-arc/internal/files"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/sync/errgroup"
 )
+
+// maxConcurrency bounds the number of concurrent GitHub API requests. GitHub
+// applies secondary rate limits to bursts of concurrent requests, so the scan
+// is capped to a modest number of in-flight calls.
+const maxConcurrency = 10
 
 // finding describes a single archived dependency discovered in a go.mod file.
 type finding struct {
@@ -73,6 +79,32 @@ type RepoInfo struct {
 	goModPath string
 }
 
+// githubRepo returns the "owner/repo" identifier for a github.com module path.
+// It reports false for non-GitHub or malformed module paths.
+func githubRepo(modPath string) (string, bool) {
+	if !strings.HasPrefix(modPath, "github.com/") {
+		return "", false
+	}
+
+	parts := strings.Split(modPath, "/")
+	if len(parts) < 3 {
+		return "", false
+	}
+
+	return parts[1] + "/" + parts[2], true
+}
+
+// hasRepoForFile reports whether infos already contains an entry for goModPath.
+func hasRepoForFile(infos []RepoInfo, goModPath string) bool {
+	for _, info := range infos {
+		if info.goModPath == goModPath {
+			return true
+		}
+	}
+
+	return false
+}
+
 // DiscoverGitHubDependencies parses the provided go.mod files and returns a map of GitHub repositories to their info.
 func DiscoverGitHubDependencies(ctx context.Context, goModFileNames []string) map[string][]RepoInfo {
 	repos := map[string][]RepoInfo{}
@@ -92,48 +124,19 @@ func DiscoverGitHubDependencies(ctx context.Context, goModFileNames []string) ma
 			continue
 		}
 
-		addDep := func(modPath string, indirect bool) {
-			if !strings.HasPrefix(modPath, "github.com/") {
-				return
-			}
-
-			parts := strings.Split(modPath, "/")
-			if len(parts) < 3 {
-				return
-			}
-
-			repo := fmt.Sprintf("%s/%s", parts[1], parts[2])
-			repos[repo] = append(repos[repo], RepoInfo{indirect, name})
-		}
-
 		for _, req := range mf.Require {
-			addDep(req.Mod.Path, req.Indirect)
+			if repo, ok := githubRepo(req.Mod.Path); ok {
+				repos[repo] = append(repos[repo], RepoInfo{indirect: req.Indirect, goModPath: name})
+			}
 		}
 
 		for _, rep := range mf.Replace {
-			if !strings.HasPrefix(rep.New.Path, "github.com/") {
+			repo, ok := githubRepo(rep.New.Path)
+			if !ok || hasRepoForFile(repos[repo], name) {
 				continue
 			}
 
-			parts := strings.Split(rep.New.Path, "/")
-			if len(parts) < 3 {
-				continue
-			}
-
-			repo := fmt.Sprintf("%s/%s", parts[1], parts[2])
-			found := false
-
-			for _, info := range repos[repo] {
-				if info.goModPath == name {
-					found = true
-
-					break
-				}
-			}
-
-			if !found {
-				repos[repo] = append(repos[repo], RepoInfo{false, name})
-			}
+			repos[repo] = append(repos[repo], RepoInfo{indirect: false, goModPath: name})
 		}
 	}
 
@@ -162,9 +165,11 @@ func ListArchived(ctx context.Context, w io.Writer, checkIndirect bool) (int, er
 		return 0, fmt.Errorf("failed to create github api client: %w", err)
 	}
 
-	var wg sync.WaitGroup
-
 	col := &collector{}
+
+	var g errgroup.Group
+
+	g.SetLimit(maxConcurrency)
 
 	for repo, infos := range repos {
 		// Skip this repository if the user does not want to include indirect
@@ -175,20 +180,19 @@ func ListArchived(ctx context.Context, w io.Writer, checkIndirect bool) (int, er
 			continue
 		}
 
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
-			result, err := gh.GetRepoResult(repo)
+		g.Go(func() error {
+			result, err := gh.GetRepoResult(ctx, repo)
 			if err != nil {
+				// A single repository failing (e.g. a 404 or rate limit) must
+				// not abort the whole scan, so the error is logged rather than
+				// propagated.
 				slog.WarnContext(ctx, fmt.Sprintf("error fetching repo %s: %v", repo, err))
 
-				return
+				return nil
 			}
 
 			if !result.Archived {
-				return
+				return nil
 			}
 
 			for _, info := range infos {
@@ -203,10 +207,16 @@ func ListArchived(ctx context.Context, w io.Writer, checkIndirect bool) (int, er
 					indirect:  info.indirect,
 				})
 			}
-		}()
+
+			return nil
+		})
 	}
 
-	wg.Wait()
+	// The worker function never returns an error, so Wait cannot fail; the
+	// result is checked regardless to satisfy errcheck and guard future change.
+	if err := g.Wait(); err != nil {
+		return 0, fmt.Errorf("failed while scanning repositories: %w", err)
+	}
 
 	count, err := col.Flush(w)
 	if err != nil {
