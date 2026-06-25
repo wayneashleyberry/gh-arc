@@ -101,6 +101,26 @@ func TestCollector_Flush_SortsDeterministically(t *testing.T) {
 	require.Equal(t, expected, buf.String())
 }
 
+func TestCollector_Flush_TieBreakIndirect(t *testing.T) {
+	t.Parallel()
+
+	// Same go.mod and repo, differing only by indirect, inserted indirect-first.
+	col := &collector{}
+	col.Add(finding{goModPath: "go.mod", repo: testRepo, pushedAt: "t", indirect: true})
+	col.Add(finding{goModPath: "go.mod", repo: testRepo, pushedAt: "t", indirect: false})
+
+	var buf bytes.Buffer
+
+	count, err := col.Flush(&buf)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+
+	// Direct must always sort before indirect, regardless of insertion order.
+	expected := "go.mod: https://github.com/owner/repo (last push: t)\n" +
+		"go.mod: https://github.com/owner/repo (last push: t) // indirect\n"
+	require.Equal(t, expected, buf.String())
+}
+
 func writeTempFile(t *testing.T, dir, name, content string) string {
 	t.Helper()
 

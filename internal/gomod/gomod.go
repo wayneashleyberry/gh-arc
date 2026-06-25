@@ -56,7 +56,22 @@ func (c *collector) Flush(w io.Writer) (int, error) {
 			return n
 		}
 
-		return strings.Compare(a.repo, b.repo)
+		if n := strings.Compare(a.repo, b.repo); n != 0 {
+			return n
+		}
+
+		// A repo can be referenced both directly and indirectly within one
+		// go.mod (e.g. via different major versions). Sort direct before
+		// indirect so the order is fully determined regardless of the
+		// (concurrent) insertion order.
+		switch {
+		case a.indirect == b.indirect:
+			return 0
+		case a.indirect:
+			return 1
+		default:
+			return -1
+		}
 	})
 
 	for _, f := range c.findings {
@@ -183,10 +198,11 @@ func ListArchived(ctx context.Context, w io.Writer, checkIndirect bool) (int, er
 		g.Go(func() error {
 			result, err := gh.GetRepoResult(ctx, repo)
 			if err != nil {
-				// A single repository failing (e.g. a 404 or rate limit) must
-				// not abort the whole scan, so the error is logged rather than
-				// propagated.
-				slog.WarnContext(ctx, fmt.Sprintf("error fetching repo %s: %v", repo, err))
+				// A single repository failing (e.g. a 404 or rate limit) means
+				// its archived status could not be determined. That is logged
+				// at error level so it is visible without --debug, but it does
+				// not abort the rest of the scan.
+				slog.ErrorContext(ctx, fmt.Sprintf("error fetching repo %s: %v", repo, err))
 
 				return nil
 			}
