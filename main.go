@@ -9,7 +9,7 @@ import (
 	"os"
 
 	"github.com/urfave/cli/v2"
-	"github.com/wayneashleyberry/gh-arc/pkg/gomod"
+	"github.com/wayneashleyberry/gh-arc/internal/gomod"
 )
 
 func setDefaultLogger(level slog.Leveler) {

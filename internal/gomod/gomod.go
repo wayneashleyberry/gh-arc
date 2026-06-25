@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/wayneashleyberry/gh-arc/pkg/client"
-	"github.com/wayneashleyberry/gh-arc/pkg/files"
+	"github.com/wayneashleyberry/gh-arc/internal/client"
+	"github.com/wayneashleyberry/gh-arc/internal/files"
 	"golang.org/x/mod/modfile"
 )
 
